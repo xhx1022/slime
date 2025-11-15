@@ -23,6 +23,7 @@ from slime.utils.misc import load_function
 from slime.utils.ray_utils import Box
 from slime.utils.types import Sample
 from slime.utils.wandb_utils import init_wandb_secondary
+import numpy as np 
 
 from ..utils.metric_utils import has_repetition
 from .utils import NOSET_VISIBLE_DEVICES_ENV_VARS_LIST, Lock
@@ -496,6 +497,52 @@ def _log_rollout_data(rollout_id, args, samples, rollout_extra_metrics, rollout_
 
     log_dict = {**(rollout_extra_metrics or {})}
     response_lengths = [sample.effective_response_length for sample in samples]
+
+    # 计算分位数（p50、p90、p99）
+    p50 = np.percentile(response_lengths, 50)
+    p90 = np.percentile(response_lengths, 90)
+    p99 = np.percentile(response_lengths, 99)
+
+    log_dict["perf/p50_response_length"] = p50
+    log_dict["perf/p90_response_length"] = p90
+    log_dict["perf/p99_response_length"] = p99
+
+    is_positive_list = []
+    import json
+    for i in range(0, len(samples), args.n_samples_per_prompt):  # 每次步进n
+        group = samples[i:i+args.n_samples_per_prompt]  # 取两个样
+        rewards_list = [sample.get_reward_value(args) for sample in group]
+        rewards_std = torch.tensor(rewards_list, dtype=torch.float).std()
+        is_positive = rewards_std >= 0.01
+        is_positive_list.append(is_positive)
+
+        prompt_list = [sample.prompt for sample in group]
+        if len(set(prompt_list)) != 1:
+            print(f"debug prompt length not equal: -----------------------------------------")
+            exit(1)
+
+        prompt = prompt_list[0]
+        # with open(f"/root/projects/slime_total/slime/xhx/samples_{args.n_samples_per_prompt}.jsonl", "a") as f:
+        #     f.write(json.dumps({
+        #         "idx": group[0].index / args.n_samples_per_prompt,
+        #         "rewards": rewards_list,
+        #         "reward_std": rewards_std.item(),
+        #         "is_positive": is_positive.item(),
+        #         "prompt": prompt
+        #     }) + "\n")
+
+
+
+    # 统计is_positive_list中1和0的数量
+    is_positive_array = np.array(is_positive_list)
+    count_positives = np.sum(is_positive_array == 1)
+    count_negatives = np.sum(is_positive_array == 0)
+    
+    # 添加到日志字典
+    log_dict["perf/rewards_std_ones_count"] = count_positives
+    log_dict["perf/rewards_zeros_count"] = count_negatives
+    log_dict["perf/rewards_std_ones_ratio"] = count_positives / len(is_positive_list) if len(is_positive_list) > 0 else 0   
+
     log_dict["perf/rollout_time"] = rollout_time
     if args.rollout_num_gpus:
         log_dict["perf/tokens_per_gpu_per_sec"] = sum(response_lengths) / rollout_time / args.rollout_num_gpus
